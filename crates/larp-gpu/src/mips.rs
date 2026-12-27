@@ -756,11 +756,51 @@ pub(crate) fn held_here() -> bool {
     HELD_HERE.with(std::cell::Cell::get)
 }
 
-fn lock_mips() -> (std::sync::MutexGuard<'static, Option<Mips>>, HeldHere) {
+/// Where the handles' lock was last taken, for who waits long for it to name.
+static LOCK_TAKEN_AT: std::sync::atomic::AtomicPtr<std::panic::Location<'static>> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// A wait this long for the handles' lock is told, the first [`LONG_WAITS_TOLD`] of a run.
+const LONG_WAIT_US: u64 = 4_000;
+const LONG_WAITS_TOLD: u64 = 400;
+
+thread_local! {
+    static LOCK_WAITED_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What this thread has waited for the handles' lock since the last call, in microseconds.
+pub fn take_lock_wait_us() -> u64 {
+    LOCK_WAITED_US.with(|waited| waited.replace(0))
+}
+
+#[cold]
+fn wait_for_mips(at: &'static std::panic::Location<'static>) -> std::sync::MutexGuard<'static, Option<Mips>> {
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let holder = LOCK_TAKEN_AT.load(Relaxed);
+    let began = std::time::Instant::now();
     let g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let waited_us = began.elapsed().as_micros() as u64;
+    LOCK_WAITED_US.with(|waited| waited.set(waited.get() + waited_us));
+    if waited_us >= LONG_WAIT_US && TOLD.fetch_add(1, Relaxed) < LONG_WAITS_TOLD {
+        // SAFETY: only `Location::caller`'s references, which live for the program, are stored.
+        let held_by = unsafe { holder.as_ref() }.map_or(0, |l| l.line());
+        tracing::info!(waited_us, waiter = at.line(), held_by, "mips: a long wait for the handles' lock (lines of mips.rs)");
+    }
+    g
+}
+
+#[track_caller]
+fn lock_mips() -> (std::sync::MutexGuard<'static, Option<Mips>>, HeldHere) {
+    let at = std::panic::Location::caller();
+    let g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => wait_for_mips(at),
+    };
+    LOCK_TAKEN_AT.store(std::ptr::from_ref(at).cast_mut(), Relaxed);
     (g, HeldHere::mark())
 }
 
+#[track_caller]
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let (mut g, held) = lock_mips();
     let m = g.get_or_insert_with(Mips::default);
@@ -4453,6 +4493,24 @@ mod compaction_tests {
         let (idle, moved) = (CompactLook::default(), CompactLook { moved: 1, ..Default::default() });
         assert_eq!((idle.rest(&PRESSED_PACE), moved.rest(&PRESSED_PACE)), (0, 0));
         assert!(COMPACT_EVERY < moved.rest(&ROOMY_PACE) && moved.rest(&ROOMY_PACE) < idle.rest(&ROOMY_PACE));
+    }
+
+    #[test]
+    fn a_wait_for_the_handles_lock_is_counted_on_the_thread_that_waited() {
+        let (held, taken) = std::sync::mpsc::channel();
+        take_lock_wait_us();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                with_mips(|_| {
+                    held.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                });
+            });
+            taken.recv().unwrap();
+            with_mips(|_| ());
+        });
+        assert!(take_lock_wait_us() >= 10_000);
+        assert_eq!(take_lock_wait_us(), 0, "taken once");
     }
 
     #[test]

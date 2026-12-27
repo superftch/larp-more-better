@@ -743,10 +743,38 @@ pub(crate) fn log_budget_summary() {
     }
 }
 
+/// Textures in a job whose ring of `capacity` is read from `read_at` up to `write_at`.
+fn job_entries(read_at: u32, write_at: u32, capacity: u32) -> u32 {
+    if write_at >= read_at { write_at - read_at } else { capacity.saturating_sub(read_at) + write_at }
+}
+
+/// A job that held the render thread this long is told, the first [`SLOW_JOBS_TOLD`] of a run. The
+/// frame's budget is looked at between jobs only, so one job of many textures runs past it whole.
+const SLOW_JOB_US: u64 = 16_000;
+const SLOW_JOBS_TOLD: u64 = 200;
+
+fn tell_slow_job(entries: u32, elapsed_us: u64, lock_us: u64) {
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    if elapsed_us >= SLOW_JOB_US && TOLD.fetch_add(1, Ordering::Relaxed) < SLOW_JOBS_TOLD {
+        tracing::info!(entries, elapsed_us, lock_us, "mips: one residency job held the render thread");
+    }
+}
+
 pub(crate) extern "system" fn residency_update(job: u64) -> u64 {
+    // SAFETY: the title's job and its ring, under the title's lock.
+    let entries = unsafe {
+        let at = job as usize;
+        match (get::<u32>(at + 0x68), get::<u32>(at + 0x6C)) {
+            // As in `update_residency`: an empty job's ring is not read.
+            (read_at, write_at) if read_at == write_at => 0,
+            (read_at, write_at) => job_entries(read_at, write_at, get::<u32>(get::<usize>(at + 0x60) + 0x10)),
+        }
+    };
+    layer::take_lock_wait_us();
     let began = larp_core::flight::qpc_now();
     let issued = layer::pass(|| update_residency(job));
     let elapsed_us = larp_core::flight::add_mips_since(began);
+    tell_slow_job(entries, elapsed_us, layer::take_lock_wait_us());
     maybe_defer_next_pending_job(at(), elapsed_us);
     issued
 }
@@ -2994,6 +3022,13 @@ mod sampler_tests {
         assert_eq!(stored(&images), (2, 32));
         assert_eq!(bytes_at(first, 16), [9; 16]);
         assert_eq!(bytes_at(other, 16), [8; 16]);
+    }
+
+    #[test]
+    fn a_jobs_textures_are_counted_past_the_end_of_its_ring() {
+        assert_eq!(job_entries(5, 5, 64), 0);
+        assert_eq!(job_entries(5, 45, 64), 40);
+        assert_eq!(job_entries(60, 4, 64), 8);
     }
 
     #[test]
