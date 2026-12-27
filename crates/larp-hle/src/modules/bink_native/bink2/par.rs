@@ -72,6 +72,7 @@ impl<T: Send + 'static> Worker<T> {
         });
         let receiver = Arc::clone(&mailbox);
         let thread = thread::Builder::new().name("bink2-decode".into()).spawn(move || {
+            super::super::above_normal();
             loop {
                 let mut slot = receiver
                     .changed

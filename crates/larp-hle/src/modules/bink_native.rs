@@ -101,6 +101,8 @@ const NEUTRAL_CHROMA: u8 = 128;
 const OPAQUE: u8 = 255;
 const MAX_SKIPS: u32 = 3;
 const LATE_PERIODS: u32 = 4;
+/// The most a frame may come due ahead of its time: half of a 30 fps game frame.
+const MAX_LEAD: Duration = Duration::from_micros(16_667);
 const TITLE_SOUND_MARK: usize = 0x638;
 const SOUND_STATE_BYTES: usize = 0x400;
 const SOUND_READY: usize = 0x170;
@@ -116,6 +118,9 @@ const MAX_FEED_BYTES: u32 = 1 << 20;
 const QUEUED_SECONDS: usize = 2;
 const MAX_QUEUED_SECONDS: usize = 8;
 const MIX_PERIOD: Duration = Duration::from_millis(5);
+/// The sound gathered before it plays on once the output has run dry: one short gap, where feeding
+/// each late packet as it comes is a gap a packet.
+const REFILL: Duration = Duration::from_millis(150);
 
 // The title copies HBINK+0x60 into the first four constant vectors of its
 // video draw. The shader computes Cr * c0 + Cb * c1 + c2 + Y * c3 from R8
@@ -523,11 +528,52 @@ impl Queue {
 struct Line {
     queue: Queue,
     speaker: Option<Speaker>,
+    supply: Supply,
+}
+
+/// How far ahead of real time the output has been fed.
+#[derive(Default)]
+struct Supply {
+    began: Option<Instant>,
+    fed: Duration,
+    /// The output ran dry; since when there is sound again, if there is.
+    dry: Option<Option<Instant>>,
+    gaps: u32,
+}
+
+impl Supply {
+    fn feed(&mut self, now: Instant, played: Duration) {
+        self.began.get_or_insert(now);
+        self.fed += played;
+    }
+
+    /// Whether to hold back what is `queued` and let more gather.
+    fn holds(&mut self, now: Instant, queued: Duration) -> bool {
+        if self.dry.is_none() && self.began.is_some_and(|began| now.saturating_duration_since(began) > self.fed) {
+            (self.began, self.fed, self.dry) = (None, Duration::ZERO, Some(None));
+            self.gaps = self.gaps.saturating_add(1);
+        }
+        let Some(refilling) = self.dry.as_mut() else { return false };
+        if queued.is_zero() {
+            return true;
+        }
+        let since = *refilling.get_or_insert(now);
+        if queued < REFILL && now.saturating_duration_since(since) < REFILL {
+            return true;
+        }
+        self.dry = None;
+        false
+    }
+
+    fn restart(&mut self) {
+        (self.began, self.fed, self.dry) = (None, Duration::ZERO, None);
+    }
 }
 
 struct Sound {
     line: Mutex<Line>,
     channels: usize,
+    rate: u32,
     volume: AtomicI32,
     paused: AtomicBool,
     next: AtomicU32,
@@ -535,6 +581,10 @@ struct Sound {
 }
 
 impl Sound {
+    fn length(&self, samples: usize) -> Duration {
+        Duration::from_secs_f64((samples / self.channels) as f64 / f64::from(self.rate.max(1)))
+    }
+
     fn queue(&self, pcm: &[i16], seeks: u32, frame: u32) {
         let mut line = lock(&self.line);
         if self.seeks.load(Relaxed) == seeks {
@@ -547,6 +597,7 @@ impl Sound {
         let mut line = lock(&self.line);
         if self.seeks.load(Relaxed) == seeks {
             line.queue.clear();
+            line.supply.restart();
         }
     }
 
@@ -557,12 +608,14 @@ impl Sound {
         if !continues {
             self.seeks.fetch_add(1, Relaxed);
             line.queue.clear();
+            line.supply.restart();
         }
     }
 
     fn pause(&self, paused: bool) {
         let mut line = lock(&self.line);
         self.paused.store(paused, Relaxed);
+        line.supply.restart();
         if let Some(speaker) = line.speaker.as_mut()
             && let Some(pause) = speaker.pause
         {
@@ -582,8 +635,12 @@ impl Sound {
 
     fn mix(&self) {
         let mut line = lock(&self.line);
-        let Line { queue, speaker } = &mut *line;
+        let Line { queue, speaker, supply } = &mut *line;
         let Some(speaker) = speaker.as_mut().filter(|_| !self.paused.load(Relaxed)) else { return };
+        let now = Instant::now();
+        if supply.holds(now, self.length(queue.len)) {
+            return;
+        }
         let (block, volume) = (speaker.block(), self.volume.load(Relaxed));
         for _ in 0..MAX_FEEDS {
             if queue.len < self.channels || unsafe { (speaker.ready)(block) } == 0 {
@@ -596,6 +653,7 @@ impl Sound {
             }
             let fed = unsafe { queue.pop(out, room as usize, self.channels, volume) };
             unsafe { (speaker.unlock)(block, fed as u32) };
+            supply.feed(now, self.length(fed / 2));
             if fed == 0 {
                 return;
             }
@@ -633,8 +691,9 @@ impl Voice {
         let queued = (second * QUEUED_SECONDS).max(longest * 2).min(second * MAX_QUEUED_SECONDS);
         let queue = Queue { samples: vec![0; queued / channels * channels].into(), start: 0, len: 0 };
         let sound = Sound {
-            line: Mutex::new(Line { queue, speaker: Some(speaker) }),
+            line: Mutex::new(Line { queue, speaker: Some(speaker), supply: Supply::default() }),
             channels,
+            rate,
             volume: AtomicI32::new(UNITY_VOLUME),
             paused: AtomicBool::new(false),
             next: AtomicU32::new(1),
@@ -684,6 +743,7 @@ struct Mixer {
 
 impl Mixer {
     fn run(stops: u32) {
+        above_normal();
         loop {
             let mut playing = [const { None }; MAX_SOUNDS];
             {
@@ -855,6 +915,8 @@ struct Clock {
     since: Option<Instant>,
     advances: u32,
     skips: u32,
+    shown: u32,
+    skipped: u32,
 }
 
 impl Clock {
@@ -869,6 +931,38 @@ impl Clock {
     fn rewind(&mut self, played: Duration) {
         self.played = played;
         self.since = self.since.map(|_| Instant::now());
+    }
+
+    /// Whether the next frame is still to wait for, `elapsed` into the movie.
+    ///
+    /// The clock starts on a game frame, so a 30 fps movie in a 30 fps game has every frame come due
+    /// right as the game asks. Without a lead a call a little early shows the old frame again and the
+    /// next one finds two due and skips one, many times a second.
+    fn waits(&mut self, elapsed: Duration) -> bool {
+        let due = self.due();
+        if elapsed + (self.period / 2).min(MAX_LEAD) < due {
+            return true;
+        }
+        if elapsed.saturating_sub(due) > self.period * LATE_PERIODS {
+            self.rewind(due);
+        }
+        false
+    }
+
+    /// Whether to pass over the next frame, a whole period late or more; `cheap` when decoding keeps up.
+    /// A frame shown late keeps the clock: the sound comes with the frames, so time given up here is
+    /// sound the output goes without. [`Self::waits`] drops a long stall.
+    fn passes(&mut self, elapsed: Duration, cheap: bool) -> bool {
+        let due = self.due();
+        let late = elapsed.checked_sub(due).is_some_and(|late| late >= self.period);
+        if late && cheap && self.skips < MAX_SKIPS {
+            self.skips += 1;
+            self.skipped = self.skipped.saturating_add(1);
+            return true;
+        }
+        self.skips = 0;
+        self.shown = self.shown.saturating_add(1);
+        false
     }
 }
 
@@ -960,7 +1054,8 @@ impl Player {
             let began = Instant::now();
             video.show(frame, picture, threads);
             self.header.last_frame_num.store(frame, Relaxed);
-            self.show_micros.store(began.elapsed().as_micros().min(u128::from(u32::MAX)) as u32, Relaxed);
+            let took = began.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+            self.show_micros.store(settled(self.show_micros.load(Relaxed), took), Relaxed);
         }));
         if result.is_err() {
             tracing::error!("native Bink: showing a frame panicked");
@@ -969,6 +1064,11 @@ impl Player {
         tests::SHOWN_ON.store(unsafe { GetCurrentThreadId() }, Relaxed);
         self.finish();
     }
+}
+
+/// The usual time of a decode after one of `took`: a single slow one does not say decoding cannot keep up.
+fn settled(usual: u32, took: u32) -> u32 {
+    if usual == 0 { took } else { (usual / 8 * 7).saturating_add(took / 8) }
 }
 
 struct Job {
@@ -1173,7 +1273,7 @@ unsafe extern "system" fn BinkOpenWithOptions(
     header.open_flags.store(flags, Relaxed);
     header.num_tracks.store(sound_tracks, Relaxed);
     let period = Duration::from_secs(u64::from(container.rate_div)) / container.rate;
-    let clock = Clock { period, played: Duration::ZERO, since: None, advances: 0, skips: 0 };
+    let clock = Clock { period, played: Duration::ZERO, since: None, advances: 0, skips: 0, shown: 0, skipped: 0 };
     let capacity = container.spans.iter().map(|span| span.len as usize).max().unwrap_or(0);
     let container = Arc::new(container);
     let movie = (&raw const *header) as usize;
@@ -1212,6 +1312,18 @@ unsafe extern "system" fn BinkClose(movie: *mut c_void) {
     let Some(player) = lock(&PLAYERS).remove(&(movie as usize)) else { return };
     if let Some(sound) = &player.sound {
         Mixer::remove(sound);
+    }
+    {
+        let clock = lock(&player.clock);
+        tracing::info!(
+            width = player.container.width,
+            height = player.container.height,
+            shown = clock.shown,
+            skipped = clock.skipped,
+            decode_us = player.show_micros.load(Relaxed),
+            sound_gaps = player.sound.as_ref().map_or(0, |sound| lock(&sound.line).supply.gaps),
+            "native Bink movie closed"
+        );
     }
     player.close();
 }
@@ -1380,29 +1492,16 @@ unsafe extern "system" fn BinkWait(movie: *mut c_void) -> i32 {
     }
     let mut clock = lock(&player.clock);
     clock.since.get_or_insert_with(Instant::now);
-    let due = clock.due();
-    let Some(late) = clock.elapsed().checked_sub(due) else { return 1 };
-    if late > clock.period * LATE_PERIODS {
-        clock.rewind(due);
-    }
-    0
+    let elapsed = clock.elapsed();
+    i32::from(clock.waits(elapsed))
 }
 
 unsafe extern "system" fn BinkShouldSkip(movie: *mut c_void) -> i32 {
     let Some(player) = player(movie).filter(|player| !player.paused()) else { return 0 };
     let mut clock = lock(&player.clock);
-    let due = clock.due();
-    let late = clock.elapsed().checked_sub(due).is_some_and(|late| late >= clock.period);
-    let cheap = Duration::from_micros(u64::from(player.show_micros.load(Relaxed))) < clock.period / 2;
-    if late && cheap && clock.skips < MAX_SKIPS {
-        clock.skips += 1;
-        return 1;
-    }
-    if late {
-        clock.rewind(due);
-    }
-    clock.skips = 0;
-    0
+    let cheap = Duration::from_micros(u64::from(player.show_micros.load(Relaxed))) < clock.period * 3 / 4;
+    let elapsed = clock.elapsed();
+    i32::from(clock.passes(elapsed, cheap))
 }
 
 unsafe extern "system" fn BinkStartAsyncThread(worker: i32, _params: *const c_void) -> i32 {
@@ -1415,11 +1514,20 @@ unsafe extern "system" fn BinkStartAsyncThread(worker: i32, _params: *const c_vo
     i32::from(pool[at].is_some())
 }
 
+/// A movie's frame has one game frame to be ready in, and its sound comes with it: decoding goes ahead
+/// of the many workers at normal priority that fill every processor.
+fn above_normal() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    // SAFETY: the pseudo handle of this thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+}
+
 fn spawn_worker(name: String) -> Option<Worker> {
     let queue = Arc::new(WorkerQueue::new());
     let work = Arc::clone(&queue);
     let (started, thread_id) = mpsc::sync_channel(1);
     let thread = std::thread::Builder::new().name(name).spawn(move || {
+        above_normal();
         if started.send(unsafe { GetCurrentThreadId() }).is_ok() {
             while let Some(Job { player, seeks, frame, threads }) = work.next() {
                 player.show_and_wake(frame, threads, seeks);
@@ -2154,6 +2262,88 @@ mod tests {
             assert!(screen.shows(shown % 2, picture), "showing {shown} is {picture:?}");
         }
         unsafe { BinkClose(handle) };
+    }
+
+    /// Frames of a movie at `fps` shown twice and passed over in `ticks` game frames at `game_us`,
+    /// each asking up to `jitter_us` early or late.
+    fn uneven_frames(fps: u32, game_us: u64, jitter_us: i64, ticks: u64) -> (u32, u32) {
+        let period = Duration::from_secs(1) / fps;
+        let mut clock = Clock { period, played: Duration::ZERO, since: None, advances: 0, skips: 0, shown: 0, skipped: 0 };
+        let (mut held, mut seed) = (0, 0x2545_f491_4f6c_dd1d_u64);
+        for tick in 1..=ticks {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let jitter = (seed % (2 * jitter_us as u64 + 1)) as i64 - jitter_us;
+            let elapsed = Duration::from_micros((tick * game_us).saturating_add_signed(jitter));
+            if clock.waits(elapsed) {
+                held += 1;
+                continue;
+            }
+            while clock.passes(elapsed, true) {
+                clock.advances += 1;
+            }
+            clock.advances += 1;
+        }
+        (held, clock.skipped)
+    }
+
+    #[test]
+    fn a_movie_at_the_games_rate_shows_every_frame_once_however_the_calls_jitter() {
+        for jitter_us in [0, 1_000, 5_000, 12_000] {
+            assert_eq!(uneven_frames(30, 33_333, jitter_us, 9_000), (0, 0), "{jitter_us} us of jitter");
+        }
+    }
+
+    #[test]
+    fn a_movie_at_another_rate_still_keeps_real_time() {
+        let (held, skipped) = uneven_frames(30, 16_667, 2_000, 6_000);
+        assert!((2_990..=3_010).contains(&held) && skipped == 0, "60 fps game: {held} held, {skipped} skipped");
+        let (held, skipped) = uneven_frames(30, 40_000, 2_000, 5_000);
+        assert!(held == 0 && (990..=1_010).contains(&skipped), "25 fps game: {held} held, {skipped} skipped");
+    }
+
+    #[test]
+    fn one_slow_decode_does_not_stop_a_late_movie_catching_up() {
+        let steady = (0..20).fold(0, |usual, _| settled(usual, 9_000));
+        assert!((8_900..=9_000).contains(&steady));
+        assert!(settled(steady, 60_000) < 25_000, "one slow frame");
+        assert!((0..30).fold(steady, |usual, _| settled(usual, 60_000)) > 50_000, "decoding that is slow stays so");
+    }
+
+    #[test]
+    fn a_late_frame_that_cannot_be_passed_over_keeps_the_clock() {
+        let period = Duration::from_millis(33);
+        let mut clock = Clock { period, played: Duration::ZERO, since: None, advances: 0, skips: 0, shown: 0, skipped: 0 };
+        assert!(!clock.passes(period * 3, false));
+        assert_eq!(clock.played, Duration::ZERO, "nothing of the movie's time is dropped");
+        assert!(clock.passes(period * 3, true), "the next cheap one catches up");
+    }
+
+    #[test]
+    fn an_output_run_dry_gathers_sound_before_it_plays_on() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut supply = Supply::default();
+        assert!(!supply.holds(start, ms(33)), "the first sound plays at once");
+        supply.feed(start, ms(100));
+        assert!(!supply.holds(start + ms(90), ms(5)), "still ahead");
+        assert!(supply.holds(start + ms(120), ms(0)));
+        assert_eq!(supply.gaps, 1);
+        assert!(supply.holds(start + ms(130), ms(33)), "one packet is not enough");
+        assert!(!supply.holds(start + ms(180), ms(150)), "gathered");
+        supply.feed(start + ms(180), ms(150));
+        assert!(supply.holds(start + ms(400), ms(20)));
+        assert!(!supply.holds(start + ms(551), ms(20)), "the end of a movie is not held for good");
+        assert_eq!(supply.gaps, 2);
+    }
+
+    #[test]
+    fn a_slow_movie_does_not_come_due_more_than_half_a_game_frame_early() {
+        let period = Duration::from_millis(400);
+        let mut clock = Clock { period, played: Duration::ZERO, since: None, advances: 0, skips: 0, shown: 0, skipped: 0 };
+        assert!(clock.waits(period - MAX_LEAD - Duration::from_micros(1)));
+        assert!(!clock.waits(period - MAX_LEAD));
     }
 
     #[test]
